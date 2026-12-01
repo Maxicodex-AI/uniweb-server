@@ -8,6 +8,8 @@ const jwt = require('jsonwebtoken');
 
 const Provider = require('../models/Provider');
 const HealthAudit = require('../models/HealthAudit');
+const ProviderStat = require('../models/ProviderStat');
+const { lagosDay } = require('../utils/fleetTime');
 const { providerAuth, requireApprovedProvider } = require('../middleware/providerAuth');
 const { normalizePhone, PHONE_RE } = require('../utils/phone');
 const { validateHours, cleanServices, clean } = require('../utils/healthValidate');
@@ -136,6 +138,23 @@ router.put('/me', providerAuth, requireApprovedProvider, async (req, res) => {
     res.json({ provider: saved, message: 'Saved' });
   } catch (err) {
     console.error('Provider update error:', err.message);
+    res.status(500).json({ message: 'Server error' });
+  }
+});
+
+// ===== MY NUMBERS: the last 7 days =====
+router.get('/stats', providerAuth, async (req, res) => {
+  try {
+    const days = Array.from({ length: 7 }, (_, i) => lagosDay(i - 6)); // oldest first
+    const rows = await ProviderStat.find({ provider: req.provider._id, day: { $in: days } }).lean();
+    const byDay = new Map(rows.map(r => [r.day, r]));
+    const series = days.map(day => {
+      const r = byDay.get(day) || {};
+      return { day, views: r.views || 0, calls: r.calls || 0, directions: r.directions || 0 };
+    });
+    const total = series.reduce((t, d) => ({ views: t.views + d.views, calls: t.calls + d.calls, directions: t.directions + d.directions }), { views: 0, calls: 0, directions: 0 });
+    res.json({ series, total });
+  } catch (err) {
     res.status(500).json({ message: 'Server error' });
   }
 });

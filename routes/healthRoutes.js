@@ -17,6 +17,8 @@ const User = require('../models/user');
 const HealthSettings = require('../models/HealthSettings');
 const HealthAudit = require('../models/HealthAudit');
 const Provider = require('../models/Provider');
+const ProviderStat = require('../models/ProviderStat');
+const { lagosDay } = require('../utils/fleetTime');
 const { publicProvider } = require('../utils/openStatus');
 const { validateHours, cleanServices } = require('../utils/healthValidate');
 
@@ -301,6 +303,41 @@ router.get('/directory', auth, async (req, res) => {
     res.json({ places: list.map(p => publicProvider(p, now)), serverNow: now.toISOString() });
   } catch (err) {
     res.status(500).json({ message: 'Server error' });
+  }
+});
+
+// Counts for providers' dashboards. Anonymous: no student is recorded.
+// The directory page calls this once per place per day when it shows the list.
+router.post('/directory/views', auth, async (req, res) => {
+  try {
+    const ids = (Array.isArray((req.body || {}).ids) ? req.body.ids : []).filter(isId).slice(0, 40);
+    if (ids.length === 0) return res.json({ ok: true });
+    const approved = await Provider.find({ _id: { $in: ids }, accountStatus: 'approved' }).select('_id').lean();
+    const day = lagosDay();
+    await Promise.all(approved.map(p =>
+      ProviderStat.updateOne({ provider: p._id, day }, { $inc: { views: 1 } }, { upsert: true })
+    ));
+    res.json({ ok: true });
+  } catch (err) {
+    res.json({ ok: false }); // never bother a student about statistics
+  }
+});
+
+// A student tapped Call or Directions on a listing
+router.post('/directory/:id/event', auth, async (req, res) => {
+  try {
+    const type = (req.body || {}).type;
+    if (!isId(req.params.id) || !['call', 'directions'].includes(type)) return res.json({ ok: false });
+    const ok = await Provider.exists({ _id: req.params.id, accountStatus: 'approved' });
+    if (!ok) return res.json({ ok: false });
+    await ProviderStat.updateOne(
+      { provider: req.params.id, day: lagosDay() },
+      { $inc: type === 'call' ? { calls: 1 } : { directions: 1 } },
+      { upsert: true }
+    );
+    res.json({ ok: true });
+  } catch (err) {
+    res.json({ ok: false });
   }
 });
 
