@@ -23,7 +23,6 @@ const liveSchema = new mongoose.Schema(
     ],
 
     // Keep single faculty/department for backward compatibility
-    // and for lecturer-scoped filtering
     faculty: String,
     department: String,
 
@@ -32,12 +31,31 @@ const liveSchema = new mongoose.Schema(
       ref: 'User',
     },
 
+    // The host's own role, faculty and department. A class belongs to the
+    // host's department, even when other departments attend. This decides
+    // which admins may end it. (A super admin has no faculty or department.)
+    hostRole: String,
+    hostFaculty: String,
+    hostDepartment: String,
+
+    // Lecturer tagged by a student host. Can join and end the class.
+    invitedLecturer: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
+
     isActive: {
       type: Boolean,
       default: false,
     },
 
     scheduledAt: {
+      type: Date,
+    },
+
+    // Hard stop for the free plan (see MAX_LIVE_MINUTES in utils/liveAccess.js)
+    endsAt: {
       type: Date,
     },
 

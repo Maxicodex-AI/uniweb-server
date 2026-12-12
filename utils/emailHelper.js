@@ -9,13 +9,25 @@ const transporter = nodemailer.createTransport({
   },
 });
 
+// Names and titles are typed by users, so they must never be read as HTML
+const escapeHtml = (value) =>
+  String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
 // Send live session invite to lecturer
 async function sendLiveInvite({ lecturerEmail, lecturerName, studentName, liveTitle, liveId }) {
   try {
+    const frontend = (process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/$/, '');
+    const joinLink = `${frontend}/live/video?liveId=${encodeURIComponent(String(liveId))}`;
+
     await transporter.sendMail({
       from: `"UniWeb Platform" <${process.env.EMAIL_USER}>`,
       to: lecturerEmail,
-      subject: `📡 Live Session Started: ${liveTitle}`,
+      subject: `📡 Live Session Started: ${String(liveTitle ?? '').replace(/[\r\n]+/g, ' ')}`,
       html: `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
           
@@ -25,15 +37,15 @@ async function sendLiveInvite({ lecturerEmail, lecturerName, studentName, liveTi
 
           <div style="background: white; padding: 24px; border: 1px solid #e5e7eb; border-radius: 0 0 8px 8px;">
             
-            <h2 style="color: #1f2937;">Hi ${lecturerName || 'Lecturer'},</h2>
+            <h2 style="color: #1f2937;">Hi ${escapeHtml(lecturerName || 'Lecturer')},</h2>
             
             <p style="color: #4b5563; line-height: 1.6;">
-              Your student <strong>${studentName}</strong> has started a live session on your behalf:
+              Your student <strong>${escapeHtml(studentName)}</strong> has started a live session on your behalf:
             </p>
 
             <div style="background: #f0fdf4; border: 1px solid #dcfce7; border-radius: 8px; padding: 16px; margin: 20px 0;">
               <p style="margin: 0; color: #15803d; font-weight: 600; font-size: 16px;">
-                📡 ${liveTitle}
+                📡 ${escapeHtml(liveTitle)}
               </p>
             </div>
 
@@ -42,7 +54,7 @@ async function sendLiveInvite({ lecturerEmail, lecturerName, studentName, liveTi
             </p>
 
             <a 
-              href="http://localhost:3000/live" 
+              href="${joinLink}" 
               style="
                 display: inline-block;
                 background: #16a34a;

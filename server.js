@@ -15,10 +15,13 @@ const auth = require('./middleware/auth');
 const authorizeRole = require('./middleware/authorizeRole');
 const User = require('./models/user');
 const Driver = require('./models/Driver'); // NOTE: filename case must match exactly on Linux hosts
+const Live = require('./models/Live');
 const { lagosDay } = require('./utils/fleetTime');
 const { runFleetMigration } = require('./utils/fleetMigration');
 const SosAlert = require('./models/SosAlert');
 const { cleanupDeletedMessages } = require('./utils/cleanupHelper');
+const { endExpiredLives } = require('./utils/liveSweeper');
+const { canViewLive, isExpired } = require('./utils/liveAccess');
 
 
 // ================= CONFIG =================
@@ -129,6 +132,9 @@ app.use('/api/health', healthRoutes);
 const providerRoutes = require('./routes/providerRoutes');
 app.use('/api/providers', providerRoutes);
 
+const performanceRoutes = require('./routes/performanceRoutes');
+app.use('/api/performance', performanceRoutes);
+
 const aiRoutes = require('./routes/aiRoutes');
 app.use('/api/ai', aiRoutes);
 
@@ -136,34 +142,6 @@ app.use('/api/ai', aiRoutes);
 
 app.get('/', (req, res) => {
   res.send('✅ UniLearn Server is running...');
-});
-
-// TEMPORARY SEED ROUTE — DELETE AFTER USE
-app.get('/api/seed-admin', async (req, res) => {
-  try {
-    const bcrypt = require('bcryptjs');
-    const User = require('./models/user');
-
-    const existing = await User.findOne({ email: 'admin@uniweb.com' });
-    if (existing) return res.json({ message: 'Admin already exists', email: 'admin@uniweb.com' });
-
-    const salt = await bcrypt.genSalt(10);
-    const password = await bcrypt.hash('Admin@2024', salt);
-
-    const admin = await User.create({
-      name: 'Super Admin',
-      email: 'admin@uniweb.com',
-      password,
-      role: 'admin',
-      faculty: 'Administration',
-      department: 'Administration',
-      avatarColor: '#dc2626',
-    });
-
-    res.json({ message: 'Admin created!', email: 'admin@uniweb.com', password: 'Admin@2024' });
-  } catch (err) {
-    res.status(500).json({ message: err.message });
-  }
 });
 
 // ================= MONGODB =================
@@ -204,6 +182,12 @@ const io = new Server(server, {
 });
 
 app.set("io", io);
+
+// Ends live classes that have used up their time (45 minutes on the free plan)
+setInterval(
+  () => endExpiredLives(io).catch(e => console.error('Live sweep:', e.message)),
+  30 * 1000
+);
 
 
 // ================= SOCKET AUTH =================
@@ -548,55 +532,57 @@ io.on("connection", (socket) => {
   });
 
 
-  // ================= WEBRTC OFFER =================
-
-  socket.on("webrtc-offer", ({ offer, room }) => {
-
-    socket.to(room).emit("webrtc-offer", {
-      offer,
-    });
-
-  });
-
-
-  // ================= WEBRTC ANSWER =================
-
-  socket.on("webrtc-answer", ({ answer, room }) => {
-
-    socket.to(room).emit("webrtc-answer", {
-      answer,
-    });
-
-  });
-
-
-  // ================= WEBRTC ICE =================
-
-  socket.on("webrtc-candidate", ({ candidate, room }) => {
-
-    socket.to(room).emit("webrtc-candidate", {
-      candidate,
-    });
-
-  });
-
   // ================= JOIN LIVE ROOM =================
 
-  socket.on("joinLiveRoom", ({ room, liveId, token }) => {
-    // Anyone joining a live room gets added to it
-    // Access control was already verified by joinLive REST endpoint
-    socket.join(room);
-    console.log("📡 Joined live room:", room);
+  const liveRooms = new Set();
+  let pendingJoin = Promise.resolve();
+
+  async function joinIfAllowed({ room, liveId }) {
+    try {
+      const user = socket.userData;
+      const live = await Live.findById(liveId);
+
+      if (!live || !live.isActive) return;
+      if (typeof room !== "string" || !room.includes(String(live._id))) {
+        console.log("Blocked joinLiveRoom: room does not match session", room);
+        return;
+      }
+
+      // Same rules as the joinLive endpoint (see utils/liveAccess.js)
+      if (isExpired(live) || !canViewLive(user, live)) {
+        console.log("Blocked joinLiveRoom: not allowed in this class", user.name);
+        return;
+      }
+
+      socket.join(room);
+      liveRooms.add(room);
+      console.log("📡 Joined live room:", room);
+    } catch (err) {
+      console.error("joinLiveRoom error:", err.message);
+    }
+  }
+
+  socket.on("joinLiveRoom", (data) => {
+    pendingJoin = joinIfAllowed(data || {});
   });
 
-  // ================= LIVE ROOM JOINED (notify others) =================
 
-  socket.on("liveRoomJoined", ({ room, user }) => {
-    // Tell everyone else in the room that someone joined
-    // This triggers the lecturer to send an offer to the new student
-    socket.to(room).emit("studentJoined", { user });
-    console.log("👤 User joined live room:", user?.name);
-  });
+  // ================= LIVE ROOM EVENTS + WEBRTC =================
+  // Only relayed for live rooms this socket was allowed into
+
+  async function relay(room, event, payload) {
+    await pendingJoin;
+    if (liveRooms.has(room) && socket.rooms.has(room)) {
+      socket.to(room).emit(event, payload);
+    }
+  }
+
+  socket.on("webrtc-offer", (d) => relay(d?.room, "webrtc-offer", { offer: d?.offer }));
+  socket.on("webrtc-answer", (d) => relay(d?.room, "webrtc-answer", { answer: d?.answer }));
+  socket.on("webrtc-candidate", (d) => relay(d?.room, "webrtc-candidate", { candidate: d?.candidate }));
+
+  // Triggers the lecturer to send an offer to the new student
+  socket.on("liveRoomJoined", (d) => relay(d?.room, "studentJoined", { user: d?.user }));
 
 
   // ================= DISCONNECT =================

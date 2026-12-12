@@ -1,6 +1,11 @@
 const Notification = require('../models/Notification');
 const User = require('../models/user');
 
+// Notification types that a user can switch off in their settings
+const PREFERENCE_BY_TYPE = {
+  live_started: 'notifLive',
+};
+
 // Send notification to specific user
 async function notifyUser(userId, { type, title, message, link, data }) {
   try {
@@ -32,6 +37,11 @@ async function notifyStudents({ faculty, department, level }, { type, title, mes
     const filter = { role: 'student', faculty };
     if (department) filter.department = department;
     if (level) filter.level = level;
+
+    // Respect the student's own notification settings
+    const preference = PREFERENCE_BY_TYPE[type];
+    if (preference) filter[preference] = { $ne: false };
+
     const students = await User.find(filter).select('_id');
     const ids = students.map(s => s._id);
     if (ids.length > 0) await notifyMany(ids, { type, title, message, link, data });

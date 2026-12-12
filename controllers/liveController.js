@@ -1,4 +1,54 @@
 const Live = require('../models/Live');
+const {
+  MAX_LIVE_MINUTES,
+  canTarget,
+  canViewLive,
+  canEndLive,
+  isExpired,
+  visibilityFilter,
+} = require('../utils/liveAccess');
+
+// A class is "busy" when a live session is already running for the same
+// department at the same level (and has not run out of time).
+async function findConflict(targets, level) {
+  const now = new Date();
+  for (const target of targets) {
+    const busy = await Live.findOne({
+      isActive: true,
+      level,
+      $or: [{ endsAt: { $gt: now } }, { endsAt: { $exists: false } }],
+      targets: { $elemMatch: { faculty: target.faculty, department: target.department } },
+    }).populate('host', 'name');
+
+    if (busy) {
+      return `A live session is already running for ${target.department} (${target.faculty}) at ${level}` +
+        (busy.host?.name ? `, hosted by ${busy.host.name}` : '');
+    }
+  }
+  return null;
+}
+
+// Tells the targeted students, with a link that opens the class directly.
+// A failure here must never undo a class that has already started.
+async function notifyAudience(live, user) {
+  try {
+    const { notifyStudents } = require('../utils/notificationHelper');
+    for (const target of live.targets) {
+      await notifyStudents(
+        { faculty: target.faculty, department: target.department, level: live.level },
+        {
+          type: 'live_started',
+          title: '📡 Live Class Started',
+          message: `${user.name} started a live session: "${live.title}"`,
+          link: `/live/video?liveId=${live._id}`,
+          data: { liveId: live._id },
+        }
+      );
+    }
+  } catch (err) {
+    console.error('Live notification failed:', err.message);
+  }
+}
 
 // =========================
 // START LIVE
@@ -6,17 +56,13 @@ const Live = require('../models/Live');
 
 exports.startLive = async (req, res) => {
   try {
-
     const user = req.user;
-    const io = req.app.get("io");
+    const io = req.app.get('io');
 
-    // Check permission
-        const canStart =
-      user.role === "lecturer" ||
-      user.role === "admin" ||
-      user.role === "faculty_admin" ||
-      user.role === "department_admin" ||
-      (user.role === "student" && user.canHostLive === true);
+    const isStudentHost = user.role === 'student' && user.canHostLive === true;
+    const canStart =
+      ['lecturer', 'admin', 'faculty_admin', 'department_admin'].includes(user.role) ||
+      isStudentHost;
 
     if (!canStart) {
       return res.status(403).json({
@@ -24,127 +70,88 @@ exports.startLive = async (req, res) => {
       });
     }
 
-    // For students — use their own profile
-        // For students — use their own profile
-    if (user.role === "student" && user.canHostLive) {
-      const activeLive = await Live.findOne({
-        'targets.faculty': user.faculty,
-        'targets.department': user.department,
-        level: user.level,
-        isActive: true,
-      });
-
-      if (activeLive) {
-        return res.status(400).json({
-          message: "A live session is already running for your class",
-        });
-      }
-
-      const live = await Live.create({
-        title: req.body.title,
-        level: user.level,
-        targets: [{ faculty: user.faculty, department: user.department }],
-        faculty: user.faculty,
-        department: user.department,
-        host: user._id,
-        status: "live",
-        isActive: true,
-      });
-
-      const populated = await live.populate("host", "name role");
-
-      if (req.body.lecturerEmail) {
-        const { sendLiveInvite } = require('../utils/emailHelper');
-        const User = require('../models/user');
-        const lecturer = await User.findOne({
-          email: req.body.lecturerEmail,
-          role: "lecturer",
-        });
-        await sendLiveInvite({
-          lecturerEmail: req.body.lecturerEmail,
-          lecturerName: lecturer ? lecturer.name : null,
-          studentName: user.name,
-          liveTitle: req.body.title,
-          liveId: live._id,
-        });
-      }
-
-      io.emit("liveStarted", populated);
-
-          // Notify students about live session
-    const { notifyStudents, notifyLecturers } = require('../utils/notificationHelper');
-    for (const target of targets) {
-      await notifyStudents(
-        { faculty: target.faculty, department: target.department, level },
-        {
-          type: 'live_started',
-          title: '📡 Live Class Started',
-          message: `${user.name} started a live session: "${req.body.title}"`,
-          link: `/live`,
-          data: { liveId: live._id },
-        }
-      );
-    }
-    // Notify lecturers in same faculty
-    await notifyLecturers(targets[0].faculty, {
-      type: 'live_started',
-      title: '📡 Live Class Started',
-      message: `${user.name} started: "${req.body.title}"`,
-      link: `/live`,
-    });
-
-      return res.json(populated);
-    }    
-
-    // For lecturers/admins — use targets array from request body
-    const { title, level, targets } = req.body;
-
-    if (!title || !level || !targets || targets.length === 0) {
-      return res.status(400).json({
-        message: 'Please provide title, level and at least one faculty/department target',
-      });
+    const title = (req.body.title || '').trim();
+    if (!title) {
+      return res.status(400).json({ message: 'Please provide a title' });
     }
 
-    // Check no active live for any of the targets at this level
-    for (const target of targets) {
-      const activeLive = await Live.findOne({
-        'targets.faculty': target.faculty,
-        'targets.department': target.department,
-        level,
-        isActive: true,
-      });
-
-      if (activeLive) {
+    // Students can only host for their own class. Everyone else chooses.
+    let level;
+    let targets;
+    if (isStudentHost) {
+      level = user.level;
+      targets = [{ faculty: user.faculty, department: user.department }];
+    } else {
+      level = req.body.level;
+      targets = req.body.targets;
+      if (!level || !Array.isArray(targets) || targets.length === 0) {
         return res.status(400).json({
-          message: `A live session is already running for ${target.department} (${target.faculty}) at ${level}`,
+          message: 'Please provide title, level and at least one faculty/department target',
         });
       }
+      const outOfScope = targets.find((t) => !t?.faculty || !t?.department || !canTarget(user, t));
+      if (outOfScope) {
+        return res.status(403).json({
+          message: 'You can only start a live session for classes in your own area',
+        });
+      }
+    }
+
+    const conflict = await findConflict(targets, level);
+    if (conflict) {
+      return res.status(400).json({ message: conflict });
+    }
+
+    // Student host tags a lecturer, who gets an email with the link
+    let invitedLecturer = null;
+    if (isStudentHost && req.body.lecturerEmail) {
+      const User = require('../models/user');
+      invitedLecturer = await User.findOne({ email: req.body.lecturerEmail, role: 'lecturer' });
     }
 
     const live = await Live.create({
       title,
       level,
       targets,
-      // Store first target as primary faculty/department for lecturer filtering
       faculty: targets[0].faculty,
       department: targets[0].department,
       host: user._id,
-      status: "live",
+      hostRole: user.role,
+      hostFaculty: user.faculty,
+      hostDepartment: user.department,
+      invitedLecturer: invitedLecturer ? invitedLecturer._id : null,
+      status: 'live',
       isActive: true,
+      endsAt: new Date(Date.now() + MAX_LIVE_MINUTES * 60 * 1000),
     });
 
-    const populated = await live.populate("host", "name role");
+    const populated = await live.populate('host', 'name role');
 
-    io.emit("liveStarted", populated);
+    if (isStudentHost && req.body.lecturerEmail) {
+      try {
+        const { sendLiveInvite } = require('../utils/emailHelper');
+        await sendLiveInvite({
+          lecturerEmail: req.body.lecturerEmail,
+          lecturerName: invitedLecturer ? invitedLecturer.name : null,
+          studentName: user.name,
+          liveTitle: title,
+          liveId: live._id,
+        });
+      } catch (err) {
+        console.error('Live invite email failed:', err.message);
+      }
+    }
+
+    // Only a nudge to reload: each person's list is filtered by the server
+    io.emit('liveStarted', { _id: String(live._id) });
+    await notifyAudience(live, user);
 
     res.json(populated);
-
   } catch (error) {
     console.error(error);
-    res.status(500).json({ message: "Server error" });
+    res.status(500).json({ message: 'Server error' });
   }
 };
-
 
 
 // =========================
@@ -153,54 +160,12 @@ exports.startLive = async (req, res) => {
 
 exports.getLive = async (req, res) => {
   try {
-    const user = req.user;
-    let filter = {};
-
-    if (user.role === 'admin') {
-      // Super admin sees all
-      filter = { isActive: true };
-
-    } else if (user.role === 'faculty_admin') {
-      // Faculty admin sees only live sessions targeting their faculty
-      filter = {
-        isActive: true,
-        'targets.faculty': user.faculty,
-      };
-
-    } else if (user.role === 'department_admin') {
-      // Department admin sees only live sessions targeting their faculty
-      filter = {
-        isActive: true,
-        'targets.faculty': user.faculty,
-      };
-
-    } else if (user.role === 'lecturer') {
-      // Lecturers see live sessions in their faculty only
-      filter = {
-        isActive: true,
-        'targets.faculty': user.faculty,
-      };
-
-    } else if (user.role === 'student') {
-      // Students only see live sessions matching their faculty + department + level
-      filter = {
-        isActive: true,
-        level: user.level,
-        targets: {
-          $elemMatch: {
-            faculty: user.faculty,
-            department: user.department,
-          }
-        }
-      };
-    }
-
-    const live = await Live.find(filter)
+    const live = await Live.find(visibilityFilter(req.user))
       .populate('host', 'name role')
       .sort({ createdAt: -1 });
 
-    res.json(live);
-
+    // canEnd lets the page show the End button only to people who may use it
+    res.json(live.map((l) => ({ ...l.toObject(), canEnd: canEndLive(req.user, l) })));
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: 'Server error' });
@@ -214,45 +179,35 @@ exports.getLive = async (req, res) => {
 
 exports.endLive = async (req, res) => {
   try {
-    const io = req.app.get("io");
+    const io = req.app.get('io');
     const user = req.user;
 
     const live = await Live.findById(req.params.id);
 
     if (!live) {
-      return res.status(404).json({ message: "Live not found" });
+      return res.status(404).json({ message: 'Live not found' });
     }
 
-    // Only admin or the original host can end a live session
-    const isHost = live.host.toString() === user._id.toString();
-    const isAdmin = user.role === "admin";
-
-    if (!isHost && !isAdmin) {
+    if (!canEndLive(user, live)) {
       return res.status(403).json({
-        message: "Only the host or an admin can end this live session",
+        message: 'You are not allowed to end this live session',
       });
     }
 
     const updatedLive = await Live.findByIdAndUpdate(
       req.params.id,
-      {
-        status: "ended",
-        isActive: false,
-        endedAt: new Date(),
-      },
+      { status: 'ended', isActive: false, endedAt: new Date() },
       { new: true }
     );
 
-    io.emit("liveEnded", updatedLive);
+    io.emit('liveEnded', { _id: String(updatedLive._id) });
 
-    res.json({ message: "Live ended", live: updatedLive });
-
+    res.json({ message: 'Live ended', live: updatedLive });
   } catch (error) {
     console.error(error);
-    res.status(500).json({ message: "Server error" });
+    res.status(500).json({ message: 'Server error' });
   }
 };
-
 
 
 // =========================
@@ -261,41 +216,28 @@ exports.endLive = async (req, res) => {
 
 exports.joinLive = async (req, res) => {
   try {
-
     const { id } = req.params;
     const user = req.user;
 
-    const live = await Live.findById(id).populate("host", "name role");
+    const live = await Live.findById(id).populate('host', 'name role');
 
     if (!live) {
-      return res.status(404).json({ message: "Live not found" });
+      return res.status(404).json({ message: 'Live not found' });
     }
 
-    if (!live.isActive) {
-      return res.status(400).json({ message: "Live not active" });
+    if (!live.isActive || isExpired(live)) {
+      return res.status(400).json({ message: 'Live not active' });
     }
 
-    // ===== SCOPE CHECK =====
-    if (user.role === "admin") {
-      // Admin can join any live
-    } else if (user.role === "lecturer") {
-      // Lecturers can join any live session
-    } else if (user.role === "student") {
-      // Students can only join if their faculty+department+level matches
-      const isTarget = live.targets.some(
-        t => t.faculty === user.faculty && t.department === user.department
-      );
-      if (!isTarget || live.level !== user.level) {
-        return res.status(403).json({
-          message: "You are not allowed to join this live session",
-        });
-      }
+    if (!canViewLive(user, live)) {
+      return res.status(403).json({
+        message: 'You are not allowed to join this live session',
+      });
     }
 
-    res.json({ message: "Joined live", live });
-
+    res.json({ message: 'Joined live', live });
   } catch (error) {
     console.error(error);
-    res.status(500).json({ message: "Server error" });
+    res.status(500).json({ message: 'Server error' });
   }
 };

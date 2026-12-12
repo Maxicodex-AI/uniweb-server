@@ -9,6 +9,24 @@ const {
   ensureStudentRooms,
 } = require('../utils/roomHelpers');
 
+// Only these two roles can be chosen at sign-up. Every other role is given
+// afterwards by an admin (promote functions below).
+const SELF_REGISTER_ROLES = ['student', 'lecturer'];
+
+// What admin screens get back about a user. Never the password hash.
+const publicUser = (u) => ({
+  _id: u._id,
+  id: u._id,
+  name: u.name,
+  email: u.email,
+  role: u.role,
+  faculty: u.faculty,
+  department: u.department,
+  level: u.level,
+  canHostLive: u.canHostLive,
+  avatarColor: u.avatarColor,
+});
+
 // =======================
 // REGISTER USER
 // =======================
@@ -19,6 +37,16 @@ const registerUser = async (req, res) => {
       name, email, password, role,
       faculty, department, level,
     } = req.body;
+
+    if (!name || !email || !password) {
+      return res.status(400).json({ message: 'Name, email and password are required' });
+    }
+
+    // Without this, anyone could sign up as a Super Admin
+    const userRole = role || 'student';
+    if (!SELF_REGISTER_ROLES.includes(userRole)) {
+      return res.status(400).json({ message: 'Invalid role' });
+    }
 
     const existingUser = await User.findOne({ email });
     if (existingUser) {
@@ -31,14 +59,14 @@ const registerUser = async (req, res) => {
       name,
       email,
       password: hashedPassword,
-      role: role || 'student',
+      role: userRole,
       faculty,
       department,
-      level: role === 'student' ? level : undefined,
+      level: userRole === 'student' ? level : undefined,
       dateOfBirth: req.body.dateOfBirth || undefined,
       phone: req.body.phone || undefined,
-      regNumber: role === 'student' ? req.body.regNumber || undefined : undefined,
-      staffId: role === 'lecturer' ? req.body.staffId || undefined : undefined,
+      regNumber: userRole === 'student' ? req.body.regNumber || undefined : undefined,
+      staffId: userRole === 'lecturer' ? req.body.staffId || undefined : undefined,
     });
 
     await newUser.save();
@@ -74,7 +102,7 @@ const registerUser = async (req, res) => {
 
   } catch (error) {
     console.error('❌ registerUser error:', error);
-    res.status(500).json({ message: 'Server error', error });
+    res.status(500).json({ message: 'Server error' });
   }
 };
 
@@ -114,7 +142,7 @@ const loginUser = async (req, res) => {
 
   } catch (error) {
     console.error('❌ loginUser error:', error);
-    res.status(500).json({ message: 'Server error', error });
+    res.status(500).json({ message: 'Server error' });
   }
 };
 
@@ -149,7 +177,7 @@ const getMe = async (req, res) => {
     });
   } catch (error) {
     console.error('❌ getMe error:', error);
-    res.status(500).json({ message: 'Server error', error });
+    res.status(500).json({ message: 'Server error' });
   }
 };
 
@@ -164,7 +192,7 @@ const getAllUsers = async (req, res) => {
     res.json(users);
   } catch (error) {
     console.error('❌ getAllUsers error:', error);
-    res.status(500).json({ message: 'Server error', error });
+    res.status(500).json({ message: 'Server error' });
   }
 };
 
@@ -178,6 +206,14 @@ const toggleHostPermission = async (req, res) => {
     const { id } = req.params;
     const { canHostLive } = req.body;
     const requestingUser = req.user;
+
+    if (!['admin', 'faculty_admin', 'department_admin'].includes(requestingUser.role)) {
+      return res.status(403).json({ message: 'Only admins can manage host permission' });
+    }
+
+    if (typeof canHostLive !== 'boolean') {
+      return res.status(400).json({ message: 'canHostLive must be true or false' });
+    }
 
     const student = await User.findById(id);
     if (!student) return res.status(404).json({ message: 'User not found' });
@@ -197,9 +233,8 @@ const toggleHostPermission = async (req, res) => {
       }
     }
 
-    // STRICT 2-per-department limit when granting
+    // STRICT 2-per-department-and-level limit when granting
     if (canHostLive === true) {
-      // Don't count the student themselves if they already have permission
       const existingHosts = await User.countDocuments({
         role: 'student',
         faculty: student.faculty,
@@ -211,7 +246,7 @@ const toggleHostPermission = async (req, res) => {
 
       if (existingHosts >= 2) {
         return res.status(400).json({
-          message: `Maximum 2 student hosts allowed per department. ${student.department} already has ${existingHosts} host(s). Please demote one before granting to another.`,
+          message: `Maximum 2 student hosts allowed per department and level. ${student.department} (${student.level}) already has ${existingHosts} host(s). Please demote one before granting to another.`,
         });
       }
     }
@@ -221,7 +256,7 @@ const toggleHostPermission = async (req, res) => {
 
     res.json({
       message: `Host permission ${canHostLive ? 'granted to' : 'revoked from'} ${student.name}`,
-      user: student,
+      user: publicUser(student),
     });
 
   } catch (error) {
@@ -230,18 +265,19 @@ const toggleHostPermission = async (req, res) => {
   }
 };
 
-
 // =======================
 // GET LECTURERS BY FACULTY
 // =======================
 
+// Used by student hosts to pick the lecturer to invite, so it returns only
+// what that needs (no phone, date of birth or staff ID).
 const getLecturersByFaculty = async (req, res) => {
   try {
     const { faculty } = req.params;
     const lecturers = await User.find({
       role: { $in: ['lecturer', 'faculty_admin'] },
       faculty: faculty,
-    }).select('-password');
+    }).select('name email role faculty department');
     res.json(lecturers);
   } catch (error) {
     console.error('❌ getLecturersByFaculty error:', error);
@@ -308,7 +344,7 @@ const updateProfile = async (req, res) => {
 
   } catch (error) {
     console.error('❌ updateProfile error:', error);
-    res.status(500).json({ message: 'Server error', error });
+    res.status(500).json({ message: 'Server error' });
   }
 };
 
@@ -343,7 +379,7 @@ const promoteToAdmin = async (req, res) => {
     user.role = 'admin';
     await user.save();
 
-    res.json({ message: `${user.name} has been promoted to Super Admin`, user });
+    res.json({ message: `${user.name} has been promoted to Super Admin`, user: publicUser(user) });
 
   } catch (error) {
     console.error('❌ promoteToAdmin error:', error);
@@ -386,7 +422,7 @@ const promoteToFacultyAdmin = async (req, res) => {
 
     res.json({
       message: `${user.name} has been promoted to Faculty Admin for ${user.faculty}`,
-      user,
+      user: publicUser(user),
     });
 
   } catch (error) {
@@ -413,7 +449,7 @@ const demoteFromAdmin = async (req, res) => {
     user.role = 'lecturer';
     await user.save();
 
-    res.json({ message: `${user.name} has been demoted back to lecturer`, user });
+    res.json({ message: `${user.name} has been demoted back to lecturer`, user: publicUser(user) });
 
   } catch (error) {
     console.error('❌ demoteFromAdmin error:', error);
@@ -462,7 +498,7 @@ const promoteToDepartmentAdmin = async (req, res) => {
 
     res.json({
       message: `${user.name} has been promoted to Department Admin for ${user.department}`,
-      user,
+      user: publicUser(user),
     });
 
   } catch (error) {
@@ -498,7 +534,7 @@ const demoteDepartmentAdmin = async (req, res) => {
     user.role = 'lecturer';
     await user.save();
 
-    res.json({ message: `${user.name} has been demoted back to lecturer`, user });
+    res.json({ message: `${user.name} has been demoted back to lecturer`, user: publicUser(user) });
 
   } catch (error) {
     console.error('❌ demoteDepartmentAdmin error:', error);
